@@ -357,73 +357,92 @@ function reportBatchStatus(data) {
 }
 
 // ===== Find sidebar conversation items =====
+// Matches conversation URLs like /app/<id>, /u/1/app/<id>, /gem/<gemId>/<id>
+const CONVERSATION_HREF_RE = /\/(app|gem\/[^\/?#]+)\/[a-zA-Z0-9_-]{8,}(?:[?#]|$)/;
+const CHATS_HEADING_TEXTS = ['chats', 'recent', '对话', '聊天', '最近', '對話', '近期'];
+
+function isInMainChatArea(el) {
+  // NOTE: Gemini's sidebar is now nested inside <main>, so don't exclude main/[role=main]
+  return !!el.closest('chat-window, .conversation-container, infinite-scroller.chat-history, user-query, model-response');
+}
+
+function getSidebarItemTitle(el) {
+  const titleEl = el.querySelector('.conversation-title, [class*="conversation-title"], [data-test-id="conversation-title"]');
+  const text = (titleEl || el).textContent || '';
+  return text.replace(/[\n\r]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
 function findSidebarConversations() {
+  const seen = new Set();
   let items = [];
 
-  // Find the "Chats" heading in the sidebar to only get conversations below it
-  // The sidebar has sections: New chat, My stuff, Gems, (recent), "Chats", (conversations)
-  const sidebar = document.querySelector('nav, [role="navigation"], aside, [class*="sidebar"]');
-  if (!sidebar) {
-    console.warn('[BatchDelete] Could not find sidebar');
-    return [];
+  const add = (el) => {
+    if (!el || seen.has(el)) return;
+    if (isInMainChatArea(el)) return;
+    // Avoid adding an element nested inside an already-added one (or vice versa)
+    for (const existing of seen) {
+      if (existing.contains(el) || el.contains(existing)) return;
+    }
+    const text = getSidebarItemTitle(el);
+    if (text.length < MIN_CONVERSATION_TITLE_LENGTH || text.length > MAX_CONVERSATION_TITLE_LENGTH) return;
+    seen.add(el);
+    items.push(el);
+  };
+
+  // Strategy 0: the "Recent chats" navigation list (Gemini layout as of 2026-11)
+  const recentNav = document.querySelector('nav[aria-label="Recent chats"], [role="navigation"][aria-label="Recent chats"]');
+  if (recentNav) {
+    recentNav.querySelectorAll('a[href]').forEach(a => {
+      const href = a.getAttribute('href') || '';
+      if (CONVERSATION_HREF_RE.test(href)) add(a);
+    });
   }
 
-  // Strategy: Find the "Chats" text node and only get links that come AFTER it
-  let chatsHeadingFound = false;
-  let chatsHeadingElement = null;
+  // Strategy 1: links whose href looks like a conversation URL (searched document-wide,
+  // since Gemini's sidebar container tag/classes change frequently)
+  if (items.length === 0) {
+    document.querySelectorAll('a[href]').forEach(a => {
+      const href = a.getAttribute('href') || '';
+      if (CONVERSATION_HREF_RE.test(href)) add(a);
+    });
+  }
 
-  // Look for "Chats" heading text in the sidebar
-  const allTextElements = sidebar.querySelectorAll('h1, h2, h3, h4, h5, h6, p, span, div');
-  for (const el of allTextElements) {
-    const text = el.textContent.trim();
-    // Match "Chats" heading (direct text content, not deeply nested text)
-    if (text === 'Chats' && el.children.length === 0) {
-      chatsHeadingElement = el;
-      chatsHeadingFound = true;
-      console.log(`[BatchDelete] Found "Chats" heading: <${el.tagName.toLowerCase()}>`);
-      break;
+  // Strategy 2: known Gemini conversation item markers (items may be non-<a> elements)
+  if (items.length === 0) {
+    const selectors = [
+      '[data-test-id="conversation"]',
+      'conversations-list .conversation',
+      '.conversation-items-container .conversation',
+      'div.conversation[role="button"]',
+      '[jslog*="c_"].conversation',
+    ];
+    for (const sel of selectors) {
+      document.querySelectorAll(sel).forEach(add);
+      if (items.length > 0) break;
     }
   }
 
-  if (!chatsHeadingFound) {
-    console.warn('[BatchDelete] Could not find "Chats" heading in sidebar');
-    // Fallback: try to find conversations by URL pattern, but exclude known non-chat links
-    const allLinks = sidebar.querySelectorAll('a[href]');
-    items = Array.from(allLinks).filter(a => {
-      const href = a.getAttribute('href') || '';
-      const text = a.textContent.trim();
-      // Exclude known non-conversation items
-      if (text.includes('New chat') || text.includes('My stuff') || text.includes('Gems')) return false;
-      if (href.includes('settings') || href.includes('help') || href.includes('faq')) return false;
-      if (text.length < MIN_CONVERSATION_TITLE_LENGTH || text.length > MAX_CONVERSATION_TITLE_LENGTH) return false;
-      return true;
-    });
-    console.log(`[BatchDelete] Fallback: found ${items.length} conversations`);
-    return items;
+  // Strategy 3 (legacy): any link after a "Chats" heading in a navigation container
+  if (items.length === 0) {
+    const containers = document.querySelectorAll('nav, [role="navigation"], aside, side-navigation, bard-sidenav, mat-sidenav, [class*="sidenav"], [class*="sidebar"]');
+    for (const container of containers) {
+      const heading = Array.from(container.querySelectorAll('h1, h2, h3, h4, h5, h6, p, span, div'))
+        .find(el => el.children.length === 0 && CHATS_HEADING_TEXTS.includes(el.textContent.trim().toLowerCase()));
+      if (!heading) continue;
+      container.querySelectorAll('a[href]').forEach(a => {
+        if (!(heading.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING)) return;
+        const text = a.textContent.trim();
+        const href = a.getAttribute('href') || '';
+        if (text === 'Settings & help' || text === 'Settings') return;
+        if (href.includes('settings') || href.includes('/faq')) return;
+        add(a);
+      });
+      if (items.length > 0) break;
+    }
   }
 
-  // Get all links in the sidebar
-  const allLinks = Array.from(sidebar.querySelectorAll('a[href]'));
-  
-  // Filter to only links that appear AFTER the "Chats" heading in DOM order
-  // We use compareDocumentPosition to check ordering
-  items = allLinks.filter(a => {
-    // Must come after the Chats heading
-    const position = chatsHeadingElement.compareDocumentPosition(a);
-    const isAfter = !!(position & Node.DOCUMENT_POSITION_FOLLOWING);
-    if (!isAfter) return false;
-
-    // Exclude only the "Settings & help" sidebar link, not conversations with "help" in title
-    const text = a.textContent.trim();
-    const href = a.getAttribute('href') || '';
-    if (text === 'Settings & help' || text === 'Settings') return false;
-    if (href.includes('settings') || href.includes('/faq')) return false;
-    if (text.length < MIN_CONVERSATION_TITLE_LENGTH || text.length > MAX_CONVERSATION_TITLE_LENGTH) return false;
-
-    return true;
-  });
-
-  console.log(`[BatchDelete] Found ${items.length} conversations under "Chats" heading`);
+  items.forEach(el => el.classList.add('gce-conv-item'));
+  console.log(`[BatchDelete] Found ${items.length} sidebar conversations`);
   return items;
 }
 
@@ -671,6 +690,12 @@ async function simulateDeleteConversation(conversationElement) {
   const parent = conversationElement.closest('li') || conversationElement.parentElement;
   
   if (parent) {
+    // Gemini 2026-11: row wrapper contains <a> + sibling actions with
+    // button[aria-label="More options for <title>"]
+    moreBtn = parent.querySelector('button[aria-label^="More options for"], button[aria-label*="More options"]');
+  }
+
+  if (parent && !moreBtn) {
     // Look for button with aria-label containing "more" or "options" or the three dot icon
     moreBtn = parent.querySelector('button[aria-label*="ore"], button[aria-label*="ption"], button[aria-label*="enu"], button[data-mat-icon-name*="more"], [class*="more"], [class*="option"]');
     
@@ -865,8 +890,8 @@ async function batchDeleteSelected() {
   // We need to collect them first since the DOM changes after each deletion
   const conversationsToDelete = [];
   checkedBoxes.forEach(cb => {
-    const conv = cb.closest('a') || cb.parentElement;
-    const name = conv ? conv.textContent.replace(/[\n\r]/g, ' ').trim().substring(0, 50) : `Conversation`;
+    const conv = cb.closest('.gce-conv-item') || cb.closest('a') || cb.parentElement;
+    const name = conv ? getSidebarItemTitle(conv).substring(0, 50) : `Conversation`;
     conversationsToDelete.push({ element: conv, name, checkbox: cb });
   });
 
@@ -884,7 +909,7 @@ async function batchDeleteSelected() {
         console.log(`[BatchDelete] Element detached, re-finding: "${name}"`);
         const currentConversations = findSidebarConversations();
         const refound = currentConversations.find(a => {
-          const aText = a.textContent.replace(/[\n\r]/g, ' ').trim().substring(0, 50);
+          const aText = getSidebarItemTitle(a).substring(0, 50);
           return aText === name;
         });
         if (refound) {
