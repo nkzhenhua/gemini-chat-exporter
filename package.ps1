@@ -10,7 +10,8 @@ $filesToCopy = @(
     "content.js",
     "popup.html",
     "popup.js",
-    "popup.css"
+    "popup.css",
+    "batch-delete.css"
 )
 
 # Copy files to dist
